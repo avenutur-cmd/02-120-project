@@ -31,19 +31,14 @@ PARAMETERS_FILE = Path(__file__).resolve().parent / "halibut_biological_paramete
 CATCH_FILE = Path(__file__).resolve().parent / "historical_halibut_catch.csv"
 LEGAL_SIZE_INCHES = 22.0
 
-# Instantaneous fishing mortality rate (per year). PLACEHOLDER: replace with a
-# value from your sources or one estimated from the historical catch data.
-FISHING_MORTALITY = 0.0
+# There are no fixed constants for fishing mortality F or unfished recruitment
+# R0: both come from the historical catches. historical_baseline() calibrates
+# R0, and fishing_mortality_summary() gives the median F solved from 1969-2019.
 
 # Fraction of eggs that survive to become age-1 fish. 1.0 means every egg
 # survives (raw egg counts); main() replaces it with the value from
 # tune_egg_survival(), which makes the unfished population stable.
 EGG_SURVIVAL_RATE = 1.0
-
-# Number of age-1 fish produced each year by the unfished population (R0).
-# PLACEHOLDER: every population count scales with this value, so it sets the
-# units of the results; replace it with an abundance estimate if you find one.
-UNFISHED_RECRUITS = 1_000_000
 
 # Beverton-Holt steepness h: the fraction of unfished recruitment still produced
 # when egg production is cut to 20% of unfished. Ranges from 0.2 (recruits
@@ -502,36 +497,43 @@ def print_matrix(matrix, params):
 def main():
     params = read_parameters(PARAMETERS_FILE)
 
+    # Calibrate first: R0 and the historical F used below both come from the catches.
+    years, catches_lbs = read_historical_catch(CATCH_FILE)
+    unfished_recruits, result = historical_baseline(params, catches_lbs)
+    summary = fishing_mortality_summary(result)
+    historical_f = summary["median"]
+
     raw = build_leslie_matrix(params, 0.0, LEGAL_SIZE_INCHES, EGG_SURVIVAL_RATE)
     egg_survival = tune_egg_survival(params, LEGAL_SIZE_INCHES)
     print(f"Unfished eigenvalue with egg survival {EGG_SURVIVAL_RATE}: {dominant_eigenvalue(raw):.4f}")
     print(f"Tuned egg survival rate: {egg_survival:.4e}")
 
-    matrix = build_leslie_matrix(params, FISHING_MORTALITY, LEGAL_SIZE_INCHES, egg_survival)
+    matrix = build_leslie_matrix(params, historical_f, LEGAL_SIZE_INCHES, egg_survival)
     fished = params["age"][params["length"] >= LEGAL_SIZE_INCHES]
-    print(f"Fishing mortality F = {FISHING_MORTALITY} applied to ages {fished[0]}-{fished[-1]} "
-          f"(length >= {LEGAL_SIZE_INCHES} in)")
+    print(f"Fishing mortality F = {historical_f:.4f} ({years[0]}-{years[-1]} historical median) applied to "
+          f"ages {fished[0]}-{fished[-1]} (length >= {LEGAL_SIZE_INCHES} in)")
     print(f"Dominant eigenvalue: {dominant_eigenvalue(matrix):.10f}\n")
     print_matrix(matrix, params)
 
-    initial_population = unfished_population(params, LEGAL_SIZE_INCHES, UNFISHED_RECRUITS)
+    initial_population = unfished_population(params, LEGAL_SIZE_INCHES, unfished_recruits)
     history = simulate(matrix, initial_population, SIMULATION_YEARS)
     totals = history.sum(axis=1)
-    print(f"\n{'year':>4} {'total fish':>14} {'vs. year 0':>11}")
+    print(f"\nLinear model at the historical median F, starting unfished:")
+    print(f"{'year':>4} {'total fish':>14} {'vs. year 0':>11}")
     for year in range(0, SIMULATION_YEARS + 1, 10):
         print(f"{year:>4} {totals[year]:>14,.0f} {totals[year] / totals[0]:>11.4f}")
 
-    alpha, beta = beverton_holt_parameters(params, LEGAL_SIZE_INCHES, STEEPNESS, UNFISHED_RECRUITS)
+    alpha, beta = beverton_holt_parameters(params, LEGAL_SIZE_INCHES, STEEPNESS, unfished_recruits)
     print(f"\nBeverton-Holt recruitment, steepness h = {STEEPNESS}")
     print(f"Egg survival at low density (alpha): {alpha:.4e}")
-    unfished_eggs = UNFISHED_RECRUITS * eggs_per_recruit(params, 0.0, LEGAL_SIZE_INCHES)
+    unfished_eggs = unfished_recruits * eggs_per_recruit(params, 0.0, LEGAL_SIZE_INCHES)
     unfished_egg_survival = beverton_holt(unfished_eggs, alpha, beta) / unfished_eggs
     print(f"Egg survival at unfished density:    {unfished_egg_survival:.4e} "
           f"(linear model's tuned value: {egg_survival:.4e})")
 
     print(f"\n{'F':>5} {'total, year ' + str(SIMULATION_YEARS):>18} {'equilibrium':>14} "
           f"{'catch/year':>12}")
-    for fishing_mortality in [0.0, 0.1, 0.2, 0.3, 0.5, 1.0, 2.0]:
+    for fishing_mortality in [0.0, 0.1, 0.2, round(historical_f, 3), 0.5, 1.0, 2.0]:
         history = simulate_density_dependent(params, fishing_mortality, LEGAL_SIZE_INCHES,
                                              alpha, beta, initial_population, SIMULATION_YEARS)
         recruits = equilibrium_recruits(params, fishing_mortality, LEGAL_SIZE_INCHES, alpha, beta)
@@ -540,12 +542,10 @@ def main():
         print(f"{fishing_mortality:>5} {history[-1].sum():>18,.0f} {equilibrium_total:>14,.0f} "
               f"{catch:>12,.0f}")
 
-    years, catches_lbs = read_historical_catch(CATCH_FILE)
     print(f"\nHistorical hindcast {years[0]}-{years[-1]}: start at {INITIAL_DEPLETION:.1%} of unfished "
           f"spawning biomass, calibrate R0 to end at {TARGET_FINAL_DEPLETION:.1%}")
-    recruits, result = historical_baseline(params, catches_lbs)
-    unfished = unfished_population(params, LEGAL_SIZE_INCHES, recruits)
-    print(f"Calibrated R0: {recruits:,.0f} age-1 fish/year")
+    unfished = unfished_population(params, LEGAL_SIZE_INCHES, unfished_recruits)
+    print(f"Calibrated R0: {unfished_recruits:,.0f} age-1 fish/year")
     print(f"Unfished spawning biomass: {spawning_biomass(params, unfished):,.0f} lbs "
           f"(total biomass {biomass(params, unfished):,.0f} lbs)")
     print(f"Constant F behind the {years[0]} starting stock: {result['initial_fishing_mortality']:.4f}")
@@ -563,7 +563,6 @@ def main():
     print(f"Self-check passed: solved F reproduces every non-collapsed year's catch "
           f"(largest relative error {error:.2e})")
 
-    summary = fishing_mortality_summary(result)
     print(f"\nHistorical F ({summary['years_used']} years, {summary['collapse_years_left_out']} collapse "
           f"years left out): median {summary['median']:.3f}, mean {summary['mean']:.3f}, "
           f"range {summary['min']:.3f}-{summary['max']:.3f}")
@@ -572,7 +571,7 @@ def main():
     print(f"{'limit (in)':>10} {'final depletion':>16} {'lowest':>8} {'collapse years':>15} "
           f"{'catch taken':>12}")
     for size_limit in [0, 15, 22, 26, 30, 35]:
-        replay = replay_size_limit(params, catches_lbs, recruits, result, size_limit)
+        replay = replay_size_limit(params, catches_lbs, unfished_recruits, result, size_limit)
         print(f"{size_limit:>10} {replay['depletion'][-1]:>16.1%} {replay['depletion'].min():>8.1%} "
               f"{int(replay['collapsed'].sum()):>15} {replay['catch_lbs'].sum() / catches_lbs.sum():>12.1%}")
 

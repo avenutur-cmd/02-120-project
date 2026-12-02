@@ -57,7 +57,9 @@ class LeslieRequest(BaseModel):
 
 class SchaeferRequest(BaseModel):
     growth_rate: float = Field(schaefer.GROWTH_RATE, gt=0, le=5, description="Intrinsic growth rate r, per year")
-    carrying_capacity: float = Field(schaefer.CARRYING_CAPACITY, gt=0,
+    # Defaults to the unfished spawning biomass from the startup calibration, so K
+    # always matches the R0 the other endpoints use.
+    carrying_capacity: float = Field(float(UNFISHED_SPAWNING_LBS), gt=0,
                                      description="Carrying capacity K, pounds of spawning biomass")
     harvest: float = Field(750_000, ge=0, description="Constant harvest H, pounds per year")
     initial_population: float | None = Field(None, gt=0, description="Starting population; defaults to K")

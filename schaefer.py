@@ -13,21 +13,31 @@ Working in pounds lets H be compared directly with the historical catches in
 historical_halibut_catch.csv (Total_Catch_Lbs).
 """
 
+from functools import lru_cache
+
 import numpy as np
 from scipy.integrate import solve_ivp
 
 import leslie_model as lm
 
-# Carrying capacity (pounds): unfished spawning biomass from leslie_model's
-# calibrated 1969-2019 hindcast (R0 = 645,964 age-1 fish/year, 22-inch limit,
-# steepness 0.9). test_carrying_capacity_matches_calibration() checks that this
-# still matches if the CSVs or calibration settings change.
-CARRYING_CAPACITY = 19_213_578
-
 # Intrinsic growth rate (per year). Assumed value.
 GROWTH_RATE = 0.2
 
 SIMULATION_YEARS = 50
+
+
+@lru_cache(maxsize=1)
+def carrying_capacity():
+    """Carrying capacity K (pounds): unfished spawning biomass of the calibrated Leslie model.
+
+    Computed from leslie_model's 1969-2019 hindcast calibration (22-inch limit,
+    default steepness) rather than typed in, so K follows the CSVs automatically.
+    The calibration takes a fraction of a second, so the result is cached.
+    """
+    params = lm.read_parameters(lm.PARAMETERS_FILE)
+    _, catches_lbs = lm.read_historical_catch(lm.CATCH_FILE)
+    recruits, _ = lm.historical_baseline(params, catches_lbs)
+    return float(lm.spawning_biomass(params, lm.unfished_population(params, lm.LEGAL_SIZE_INCHES, recruits)))
 
 
 def maximum_sustainable_yield(r, K):
@@ -64,11 +74,12 @@ def simulate(r, K, harvest, initial_population, years, t_eval=None):
 
 def test_crash_above_msy():
     """Any constant harvest above rK/4 drives the population from K to 0."""
-    msy = maximum_sustainable_yield(GROWTH_RATE, CARRYING_CAPACITY)
+    K = carrying_capacity()
+    msy = maximum_sustainable_yield(GROWTH_RATE, K)
     # Just above MSY the population lingers near K/2 for centuries, so allow a long horizon.
     for multiple in [1.01, 1.1, 1.5, 2.0, 5.0]:
         harvest = multiple * msy
-        sol = simulate(GROWTH_RATE, CARRYING_CAPACITY, harvest, CARRYING_CAPACITY, years=2000)
+        sol = simulate(GROWTH_RATE, K, harvest, K, years=2000)
         assert sol.status == 1, f"H = {multiple} x MSY did not crash within 2000 years"
         assert len(sol.t_events[0]) == 1
         assert abs(sol.y[0, -1]) < 1e-3, f"H = {multiple} x MSY ended at P = {sol.y[0, -1]}, not 0"
@@ -79,29 +90,21 @@ def test_survives_below_msy():
 
     Setting dP/dt = 0 gives P* = (K/2)(1 + sqrt(1 - H/MSY)).
     """
-    msy = maximum_sustainable_yield(GROWTH_RATE, CARRYING_CAPACITY)
+    K = carrying_capacity()
+    msy = maximum_sustainable_yield(GROWTH_RATE, K)
     for multiple in [0.0, 0.5, 0.9, 0.99]:
         harvest = multiple * msy
-        sol = simulate(GROWTH_RATE, CARRYING_CAPACITY, harvest, CARRYING_CAPACITY, years=2000)
-        equilibrium = CARRYING_CAPACITY / 2 * (1 + np.sqrt(1 - multiple))
+        sol = simulate(GROWTH_RATE, K, harvest, K, years=2000)
+        equilibrium = K / 2 * (1 + np.sqrt(1 - multiple))
         assert sol.status == 0, f"H = {multiple} x MSY crashed"
         assert abs(sol.y[0, -1] - equilibrium) / equilibrium < 1e-4
 
 
-def test_carrying_capacity_matches_calibration():
-    """K must equal the unfished spawning biomass of the calibrated Leslie model (to the nearest pound)."""
-    params = lm.read_parameters(lm.PARAMETERS_FILE)
-    _, catches_lbs = lm.read_historical_catch(lm.CATCH_FILE)
-    recruits, _ = lm.historical_baseline(params, catches_lbs)
-    unfished = lm.spawning_biomass(params, lm.unfished_population(params, lm.LEGAL_SIZE_INCHES, recruits))
-    assert abs(unfished - CARRYING_CAPACITY) < 1, \
-        f"CARRYING_CAPACITY is {CARRYING_CAPACITY:,} but the calibrated model gives {unfished:,.0f}"
-
-
 def main():
-    msy = maximum_sustainable_yield(GROWTH_RATE, CARRYING_CAPACITY)
-    print(f"Schaefer model: r = {GROWTH_RATE}, K = {CARRYING_CAPACITY:,} lbs")
-    print(f"MSY = rK/4 = {msy:,.0f} lbs/year, taken at P = K/2 = {CARRYING_CAPACITY / 2:,.0f} lbs")
+    K = carrying_capacity()
+    msy = maximum_sustainable_yield(GROWTH_RATE, K)
+    print(f"Schaefer model: r = {GROWTH_RATE}, K = {K:,.0f} lbs (unfished spawning biomass, calibrated)")
+    print(f"MSY = rK/4 = {msy:,.0f} lbs/year, taken at P = K/2 = {K / 2:,.0f} lbs")
 
     years_csv, catches_lbs = lm.read_historical_catch(lm.CATCH_FILE)
     above = years_csv[catches_lbs > msy]
@@ -111,8 +114,7 @@ def main():
     years = np.arange(0, SIMULATION_YEARS + 1, 10)
     print(f"{'H / MSY':>7} " + "".join(f"{'year ' + str(y):>12}" for y in years) + "   crash year")
     for multiple in [0.0, 0.5, 0.9, 1.0, 1.1, 1.5, 2.0]:
-        sol = simulate(GROWTH_RATE, CARRYING_CAPACITY, multiple * msy, CARRYING_CAPACITY,
-                       SIMULATION_YEARS, t_eval=years)
+        sol = simulate(GROWTH_RATE, K, multiple * msy, K, SIMULATION_YEARS, t_eval=years)
         # After a crash, t_eval stops early; the remaining years are 0.
         populations = np.zeros(len(years))
         populations[:len(sol.y[0])] = sol.y[0]
@@ -121,7 +123,6 @@ def main():
 
     test_crash_above_msy()
     test_survives_below_msy()
-    test_carrying_capacity_matches_calibration()
     print("\nAll tests passed.")
 
 

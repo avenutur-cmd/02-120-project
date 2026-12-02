@@ -8,9 +8,6 @@
 const SLIDER_IDS = ["fishing_mortality", "size_limit_inches", "steepness", "years", "harvest", "hist_size_limit"];
 const LESLIE_FIELDS = ["fishing_mortality", "size_limit_inches", "steepness", "years"];
 
-// Used before the first Schaefer response arrives: r = 0.2, K = 19,213,578 lbs.
-const DEFAULT_MSY = 0.2 * 19_213_578 / 4;
-
 // A preset only sets the sliders it lists. ca_limit's fishing_mortality is
 // filled in at load time with the median F solved from the 1969-2019 catches
 // (GET /api/historical-f); it stays null if that request fails.
@@ -18,7 +15,7 @@ const PRESETS = {
   unfished:    { fishing_mortality: 0,    size_limit_inches: 22, steepness: 0.9, years: 50,  harvest: 0,      tab: "leslie" },
   ca_limit:    { fishing_mortality: null, size_limit_inches: 22, steepness: 0.9, years: 50,  harvest: 750000, tab: "leslie" },
   overfishing: { fishing_mortality: 0.6,  size_limit_inches: 0,  steepness: 0.9, years: 100, harvest: 750000, tab: "leslie" },
-  // harvest: null means 1.5 x MSY, computed when the button is pressed.
+  // harvest: null means 1.5 x the MSY in the latest Schaefer response (K comes from the server's calibration).
   msy_crash:   { fishing_mortality: 0.3,  size_limit_inches: 22, steepness: 0.9, years: 50,  harvest: null,   tab: "schaefer" },
 };
 
@@ -134,7 +131,7 @@ function applyPreset(name) {
   const preset = PRESETS[name];
   for (const id of SLIDER_IDS) {
     if (id === "harvest" && preset.harvest === null) {
-      $(id).value = 1.5 * (state.schaefer ? state.schaefer.msy : DEFAULT_MSY);
+      if (state.schaefer) $(id).value = 1.5 * state.schaefer.msy;
     } else if (preset[id] !== undefined && preset[id] !== null) {
       $(id).value = preset[id];
     }
