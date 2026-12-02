@@ -9,16 +9,26 @@ Two versions of recruitment are modeled:
 - Linear: a fixed fraction of eggs survive to age 1 (the classic Leslie matrix).
 - Density-dependent: Beverton-Holt recruitment, where egg survival falls as
   egg production rises, so a fished population can level off at a new equilibrium.
+
+Historical hindcast: the real 1969-2019 catches (pounds) are replayed through
+the density-dependent model. Each year we solve for the fishing mortality F
+that removes exactly that year's catch, and unfished recruitment R0 is
+calibrated (once, under the historical 22-inch limit) so the stock ends at the
+2020 CDFW stock assessment's estimate of 23.5% of unfished spawning biomass.
+The same R0 and 1969 starting stock can then replay the catches under any
+other size limit.
 """
 
 import csv
 from pathlib import Path
 
 import numpy as np
+from scipy.optimize import brentq
 
-# Resolved relative to this file, not the current working directory, so the CSV
-# is found no matter where the code is run from (including on the web server).
+# Resolved relative to this file, not the current working directory, so the CSVs
+# are found no matter where the code is run from (including on the web server).
 PARAMETERS_FILE = Path(__file__).resolve().parent / "halibut_biological_parameters.csv"
+CATCH_FILE = Path(__file__).resolve().parent / "historical_halibut_catch.csv"
 LEGAL_SIZE_INCHES = 22.0
 
 # Instantaneous fishing mortality rate (per year). PLACEHOLDER: replace with a
@@ -38,11 +48,25 @@ UNFISHED_RECRUITS = 1_000_000
 # Beverton-Holt steepness h: the fraction of unfished recruitment still produced
 # when egg production is cut to 20% of unfished. Ranges from 0.2 (recruits
 # proportional to eggs, no compensation) to 1.0 (recruits independent of eggs).
-# PLACEHOLDER: 0.7 is a common default for flatfish; replace it with the value
-# used in the CDFW California halibut stock assessment.
-STEEPNESS = 0.7
+# Source: 2020 CDFW California Halibut Stock Assessment.
+STEEPNESS = 0.9
 
 SIMULATION_YEARS = 50
+
+# Spawning biomass at the start of the hindcast as a fraction of unfished
+# spawning biomass. Source: Figure 2 of the 2020 CDFW California Halibut Stock
+# Assessment, which estimates the stock was around 25% of unfished spawning
+# biomass in 1971, after decades of fishing since 1916. (Our catch series starts in 1969.)
+INITIAL_DEPLETION = 0.25
+
+# Spawning biomass at the end of the hindcast (after the 2019 catch) as a fraction
+# of unfished spawning biomass. Source: 2020 CDFW California Halibut Stock Assessment.
+TARGET_FINAL_DEPLETION = 0.235
+
+# Largest fishing mortality the catch solver will try. At F = 20 about 99% of
+# legal-size fish are caught within the year, so a catch that needs more than
+# this is treated as more than the legal stock can supply (a collapse year).
+MAX_FISHING_MORTALITY = 20.0
 
 
 def read_parameters(filename):
@@ -54,7 +78,17 @@ def read_parameters(filename):
         "length": np.array([float(row["Average_Length_Inches"]) for row in rows]),
         "natural_mortality": np.array([float(row["Natural_Mortality_Rate"]) for row in rows]),
         "fecundity": np.array([float(row["Fecundity"]) for row in rows]),
+        "weight_lbs": np.array([float(row["Average_Weight_Lbs"]) for row in rows]),
     }
+
+
+def read_historical_catch(filename):
+    """Read Year and Total_Catch_Lbs from the historical catch CSV as two numpy arrays, sorted by year."""
+    with open(filename, newline="") as file:
+        rows = sorted(csv.DictReader(file), key=lambda row: int(row["Year"]))
+    years = np.array([int(row["Year"]) for row in rows])
+    catches_lbs = np.array([float(row["Total_Catch_Lbs"]) for row in rows])
+    return years, catches_lbs
 
 
 def fishing_rates(params, fishing_mortality, legal_size):
@@ -214,17 +248,244 @@ def simulate_density_dependent(params, fishing_mortality, legal_size, alpha, bet
     return history
 
 
-def catch_in_numbers(params, population, fishing_mortality, legal_size):
-    """Fish caught in one year (Baranov catch equation).
+def catch_fraction(params, fishing_mortality, legal_size):
+    """Fraction of each age class caught in one year (Baranov catch equation).
 
     Fish in an age class die at total rate Z = M + F, so a fraction
     1 - exp(-Z) die during the year, and the share F / Z of those deaths is catch.
-    population can be one year's vector (returns a number) or a whole
-    simulation history of shape (years + 1, n) (returns the catch in each year).
+    Where Z = 0 nothing dies, so the fraction is 0 rather than 0/0.
     """
     fishing = fishing_rates(params, fishing_mortality, legal_size)
     total_mortality = params["natural_mortality"] + fishing
-    return np.sum(population * fishing / total_mortality * (1 - np.exp(-total_mortality)), axis=-1)
+    deaths = fishing * (1 - np.exp(-total_mortality))
+    return np.divide(deaths, total_mortality, out=np.zeros_like(total_mortality), where=total_mortality > 0)
+
+
+def catch_in_numbers(params, population, fishing_mortality, legal_size):
+    """Fish caught in one year.
+
+    population can be one year's vector (returns a number) or a whole
+    simulation history of shape (years + 1, n) (returns the catch in each year).
+    """
+    return np.sum(population * catch_fraction(params, fishing_mortality, legal_size), axis=-1)
+
+
+def catch_in_lbs(params, population, fishing_mortality, legal_size):
+    """Pounds of fish caught in one year: the catch in each age class times its average weight."""
+    caught = population * catch_fraction(params, fishing_mortality, legal_size)
+    return np.sum(caught * params["weight_lbs"], axis=-1)
+
+
+def biomass(params, population):
+    """Total weight of the population in pounds. Works on one vector or a whole history."""
+    return population @ params["weight_lbs"]
+
+
+def spawning_biomass(params, population):
+    """Weight of mature fish in pounds: the depletion measure in CDFW's Figure 2.
+
+    An age class counts as mature if it produces eggs (fecundity > 0), so in our
+    data ages 1-2 are left out and ages 3+ count in full.
+    """
+    return population @ (params["weight_lbs"] * (params["fecundity"] > 0))
+
+
+def solve_fishing_mortality(params, population, target_catch_lbs, legal_size):
+    """Find the fishing mortality F that removes exactly target_catch_lbs this year.
+
+    Catch rises steadily with F, from 0 at F = 0 toward the whole legal-size
+    biomass as F grows without limit, so there is exactly one answer when the
+    target is below that limit, and brentq (a bracketing root finder, like
+    bisection but faster) finds it.
+
+    Returns (F, collapsed). collapsed is True when the target catch is more than
+    the legal-size fish can supply even at MAX_FISHING_MORTALITY; F is then
+    MAX_FISHING_MORTALITY, so nearly every legal fish is caught.
+    """
+    if target_catch_lbs <= 0:
+        return 0.0, False
+    if catch_in_lbs(params, population, MAX_FISHING_MORTALITY, legal_size) <= target_catch_lbs:
+        return MAX_FISHING_MORTALITY, True
+
+    def catch_gap(fishing_mortality):
+        return catch_in_lbs(params, population, fishing_mortality, legal_size) - target_catch_lbs
+
+    return brentq(catch_gap, 0.0, MAX_FISHING_MORTALITY, xtol=1e-12, rtol=1e-12), False
+
+
+def equilibrium_depletion(params, fishing_mortality, legal_size, steepness):
+    """Spawning biomass of a population fished at constant F for a long time,
+    as a fraction of unfished spawning biomass.
+
+    Both biomasses are proportional to R0, so R0 cancels and any value works here.
+    """
+    alpha, beta = beverton_holt_parameters(params, legal_size, steepness, 1.0)
+    recruits = equilibrium_recruits(params, fishing_mortality, legal_size, alpha, beta)
+    fished = spawning_biomass(params, recruits * survivorship(params, fishing_mortality, legal_size))
+    return fished / spawning_biomass(params, unfished_population(params, legal_size, 1.0))
+
+
+def depleted_population(params, unfished_recruits, legal_size, steepness, depletion):
+    """Starting population for the hindcast: the stock already fished down to `depletion`.
+
+    "Decades of fishing" is modeled as the equilibrium under a constant F, so
+    the age structure has the fewer large fish that fishing leaves behind.
+    Returns (population vector, the constant F that produces it).
+    """
+    def depletion_gap(fishing_mortality):
+        return equilibrium_depletion(params, fishing_mortality, legal_size, steepness) - depletion
+
+    if depletion_gap(MAX_FISHING_MORTALITY) > 0:
+        raise ValueError(f"No fishing mortality up to {MAX_FISHING_MORTALITY} depletes the stock to {depletion}")
+    fishing_mortality = brentq(depletion_gap, 0.0, MAX_FISHING_MORTALITY, xtol=1e-12)
+
+    alpha, beta = beverton_holt_parameters(params, legal_size, steepness, unfished_recruits)
+    recruits = equilibrium_recruits(params, fishing_mortality, legal_size, alpha, beta)
+    return recruits * survivorship(params, fishing_mortality, legal_size), fishing_mortality
+
+
+def hindcast(params, catches_lbs, unfished_recruits, legal_size=LEGAL_SIZE_INCHES,
+             steepness=STEEPNESS, initial_depletion=INITIAL_DEPLETION, initial_population=None):
+    """Replay the historical catches through the density-dependent model.
+
+    Starts from the depleted population, then each year solves for the F that
+    removes that year's catch, moves survivors up one age class, and adds
+    Beverton-Holt recruits from that year's eggs.
+
+    initial_population overrides the starting stock (initial_depletion is then
+    ignored). Pass the calibrated 22-inch run's first row to replay the same
+    catches from the same 1969 stock under a different size limit.
+
+    Returns a dict:
+    - population: shape (years + 1, n); row t is the start of year t, and the
+      last row is the stock after the final year's catch.
+    - fishing_mortality, collapsed, catch_lbs: one entry per catch year.
+      catch_lbs is the catch actually taken, which falls short of the
+      historical catch in collapse years.
+    - spawning_biomass: pounds of mature fish for every row of population.
+    - depletion: spawning biomass / unfished spawning biomass for every row.
+    - initial_fishing_mortality: the constant F behind the starting population
+      (None when initial_population was passed in).
+    """
+    alpha, beta = beverton_holt_parameters(params, legal_size, steepness, unfished_recruits)
+    unfished_spawning = spawning_biomass(params, unfished_population(params, legal_size, unfished_recruits))
+    if initial_population is None:
+        initial, initial_fishing_mortality = depleted_population(params, unfished_recruits, legal_size,
+                                                                 steepness, initial_depletion)
+    else:
+        initial, initial_fishing_mortality = np.asarray(initial_population, dtype=float), None
+
+    population = np.zeros((len(catches_lbs) + 1, len(initial)))
+    population[0] = initial
+    fishing_mortality = np.zeros(len(catches_lbs))
+    collapsed = np.zeros(len(catches_lbs), dtype=bool)
+    caught = np.zeros(len(catches_lbs))
+    for t, catch in enumerate(catches_lbs):
+        fishing_mortality[t], collapsed[t] = solve_fishing_mortality(params, population[t], catch, legal_size)
+        caught[t] = catch_in_lbs(params, population[t], fishing_mortality[t], legal_size)
+        survival_matrix = build_leslie_matrix(params, fishing_mortality[t], legal_size, egg_survival=0.0)
+        eggs = params["fecundity"] @ population[t]
+        population[t + 1] = survival_matrix @ population[t]
+        population[t + 1, 0] = beverton_holt(eggs, alpha, beta)
+
+    spawning = spawning_biomass(params, population)
+    return {
+        "population": population,
+        "fishing_mortality": fishing_mortality,
+        "collapsed": collapsed,
+        "catch_lbs": caught,
+        "spawning_biomass": spawning,
+        "depletion": spawning / unfished_spawning,
+        "initial_fishing_mortality": initial_fishing_mortality,
+    }
+
+
+def calibrate_unfished_recruits(params, catches_lbs, legal_size=22.0, steepness=0.9,
+                                initial_depletion=0.25, target_final_depletion=0.235,
+                                tolerance=1e-9):
+    """Find the unfished recruitment R0 whose hindcast ends at target_final_depletion
+    (spawning biomass after the last year's catch / unfished spawning biomass).
+
+    A bigger R0 means a bigger stock, so the same catches take a smaller share
+    of it and the final depletion is higher. That makes bisection work: keep an
+    R0 that ends too low and one that ends too high, and halve the gap. R0 could
+    be anywhere from thousands to billions of fish, so we bisect on log10(R0).
+    """
+    def final_depletion(log_recruits):
+        result = hindcast(params, catches_lbs, 10 ** log_recruits, legal_size, steepness, initial_depletion)
+        return result["depletion"][-1]
+
+    low, high = 3.0, 10.0  # log10 of R0: 1,000 to 10 billion age-1 fish
+    if not final_depletion(low) < target_final_depletion < final_depletion(high):
+        raise ValueError(f"Final depletion {target_final_depletion} is not reachable with R0 "
+                         f"between 10^{low:g} and 10^{high:g}")
+    for _ in range(200):
+        middle = (low + high) / 2
+        depletion = final_depletion(middle)
+        if abs(depletion - target_final_depletion) < tolerance:
+            break
+        if depletion < target_final_depletion:
+            low = middle
+        else:
+            high = middle
+    return 10 ** middle
+
+
+def historical_baseline(params, catches_lbs, steepness=STEEPNESS):
+    """Calibrate R0 under the historical 22-inch limit and return (R0, that hindcast).
+
+    This is the one calibration everything else reuses: replays under other
+    size limits start from this run's 1969 stock with this R0.
+    """
+    recruits = calibrate_unfished_recruits(params, catches_lbs, LEGAL_SIZE_INCHES, steepness,
+                                           INITIAL_DEPLETION, TARGET_FINAL_DEPLETION)
+    return recruits, hindcast(params, catches_lbs, recruits, LEGAL_SIZE_INCHES, steepness, INITIAL_DEPLETION)
+
+
+def replay_size_limit(params, catches_lbs, recruits, baseline, size_limit, steepness=STEEPNESS):
+    """Replay the same historical catches under a different size limit.
+
+    Uses the calibrated R0 and the baseline's 1969 stock, so the only thing that
+    changes is which fish the catch is taken from.
+    """
+    return hindcast(params, catches_lbs, recruits, size_limit, steepness,
+                    initial_population=baseline["population"][0])
+
+
+def fishing_mortality_summary(result):
+    """Median, mean, min and max of the solved F, leaving out collapse years.
+
+    In a collapse year F is just the solver's cap (MAX_FISHING_MORTALITY), not
+    a real estimate, so it would distort the mean and max.
+    """
+    solved = result["fishing_mortality"][~result["collapsed"]]
+    return {
+        "median": float(np.median(solved)),
+        "mean": float(np.mean(solved)),
+        "min": float(np.min(solved)),
+        "max": float(np.max(solved)),
+        "years_used": int(len(solved)),
+        "collapse_years_left_out": int(result["collapsed"].sum()),
+    }
+
+
+def check_hindcast_catches(params, result, catches_lbs, legal_size, tolerance=1e-6):
+    """Self-check: the solved F in each year must reproduce that year's catch from the CSV.
+
+    Feeds each year's population and F back into catch_in_lbs() and compares
+    with the CSV catch in every year that did not collapse (in a collapse year
+    the stock could not supply the catch, so a mismatch is expected). Raises
+    AssertionError on a mismatch and returns the largest relative error.
+    """
+    largest_error = 0.0
+    for t, catch in enumerate(catches_lbs):
+        if result["collapsed"][t]:
+            continue
+        reproduced = catch_in_lbs(params, result["population"][t], result["fishing_mortality"][t], legal_size)
+        error = abs(reproduced - catch) / catch
+        assert error < tolerance, f"Year index {t}: model catch {reproduced:,.0f} lbs vs. CSV {catch:,.0f} lbs"
+        largest_error = max(largest_error, error)
+    return largest_error
 
 
 def print_matrix(matrix, params):
@@ -275,6 +536,42 @@ def main():
         catch = catch_in_numbers(params, history[-1], fishing_mortality, LEGAL_SIZE_INCHES)
         print(f"{fishing_mortality:>5} {history[-1].sum():>18,.0f} {equilibrium_total:>14,.0f} "
               f"{catch:>12,.0f}")
+
+    years, catches_lbs = read_historical_catch(CATCH_FILE)
+    print(f"\nHistorical hindcast {years[0]}-{years[-1]}: start at {INITIAL_DEPLETION:.1%} of unfished "
+          f"spawning biomass, calibrate R0 to end at {TARGET_FINAL_DEPLETION:.1%}")
+    recruits, result = historical_baseline(params, catches_lbs)
+    unfished = unfished_population(params, LEGAL_SIZE_INCHES, recruits)
+    print(f"Calibrated R0: {recruits:,.0f} age-1 fish/year")
+    print(f"Unfished spawning biomass: {spawning_biomass(params, unfished):,.0f} lbs "
+          f"(total biomass {biomass(params, unfished):,.0f} lbs)")
+    print(f"Constant F behind the {years[0]} starting stock: {result['initial_fishing_mortality']:.4f}")
+
+    print(f"\n{'year':>4} {'catch (lbs)':>14} {'F':>8} {'spawning (lbs)':>15} {'depletion':>10}")
+    for t, year in enumerate(years):
+        if t % 5 == 0 or year == years[-1]:
+            flag = "  COLLAPSE" if result["collapsed"][t] else ""
+            print(f"{year:>4} {catches_lbs[t]:>14,.0f} {result['fishing_mortality'][t]:>8.4f} "
+                  f"{result['spawning_biomass'][t]:>15,.0f} {result['depletion'][t]:>10.1%}{flag}")
+    print(f"After {years[-1]} catch: depletion {result['depletion'][-1]:.4%}")
+    print(f"Collapse years: {years[result['collapsed']].tolist() or 'none'}")
+
+    error = check_hindcast_catches(params, result, catches_lbs, LEGAL_SIZE_INCHES)
+    print(f"Self-check passed: solved F reproduces every non-collapsed year's catch "
+          f"(largest relative error {error:.2e})")
+
+    summary = fishing_mortality_summary(result)
+    print(f"\nHistorical F ({summary['years_used']} years, {summary['collapse_years_left_out']} collapse "
+          f"years left out): median {summary['median']:.3f}, mean {summary['mean']:.3f}, "
+          f"range {summary['min']:.3f}-{summary['max']:.3f}")
+
+    print(f"\nSame catches, same R0 and {years[0]} stock, different size limits:")
+    print(f"{'limit (in)':>10} {'final depletion':>16} {'lowest':>8} {'collapse years':>15} "
+          f"{'catch taken':>12}")
+    for size_limit in [0, 15, 22, 26, 30, 35]:
+        replay = replay_size_limit(params, catches_lbs, recruits, result, size_limit)
+        print(f"{size_limit:>10} {replay['depletion'][-1]:>16.1%} {replay['depletion'].min():>8.1%} "
+              f"{int(replay['collapsed'].sum()):>15} {replay['catch_lbs'].sum() / catches_lbs.sum():>12.1%}")
 
 
 if __name__ == "__main__":

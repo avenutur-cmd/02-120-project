@@ -7,15 +7,15 @@
 const SLIDER_IDS = ["fishing_mortality", "size_limit_inches", "steepness", "years", "harvest"];
 const LESLIE_FIELDS = ["fishing_mortality", "size_limit_inches", "steepness", "years"];
 
-// Used before the first Schaefer response arrives: r = 0.2, K = 5,226,723.
-const DEFAULT_MSY = 0.2 * 5_226_723 / 4;
+// Used before the first Schaefer response arrives: r = 0.2, K = 19,213,578 lbs.
+const DEFAULT_MSY = 0.2 * 19_213_578 / 4;
 
 const PRESETS = {
-  unfished:    { fishing_mortality: 0,   size_limit_inches: 22, steepness: 0.7, years: 50,  harvest: 0,      tab: "leslie" },
-  ca_limit:    { fishing_mortality: 0.3, size_limit_inches: 22, steepness: 0.7, years: 50,  harvest: 200000, tab: "leslie" },
-  overfishing: { fishing_mortality: 0.6, size_limit_inches: 0,  steepness: 0.7, years: 100, harvest: 200000, tab: "leslie" },
+  unfished:    { fishing_mortality: 0,   size_limit_inches: 22, steepness: 0.9, years: 50,  harvest: 0,      tab: "leslie" },
+  ca_limit:    { fishing_mortality: 0.3, size_limit_inches: 22, steepness: 0.9, years: 50,  harvest: 750000, tab: "leslie" },
+  overfishing: { fishing_mortality: 0.6, size_limit_inches: 0,  steepness: 0.9, years: 100, harvest: 750000, tab: "leslie" },
   // harvest: null means 1.5 x MSY, computed when the button is pressed.
-  msy_crash:   { fishing_mortality: 0.3, size_limit_inches: 22, steepness: 0.7, years: 50,  harvest: null,   tab: "schaefer" },
+  msy_crash:   { fishing_mortality: 0.3, size_limit_inches: 22, steepness: 0.9, years: 50,  harvest: null,   tab: "schaefer" },
 };
 
 const state = { leslie: null, schaefer: null, controller: null, timer: null };
@@ -30,7 +30,7 @@ const FORMATS = {
   size_limit_inches: (v) => inches(v),
   steepness: (v) => v.toFixed(2),
   years: (v) => `${v} yr`,
-  harvest: (v) => `${fmtInt(v)} /yr`,
+  harvest: (v) => `${fmtInt(v)} lbs/yr`,
 };
 
 // ---------- Talking to the Python API ----------
@@ -213,7 +213,7 @@ function renderKpis() {
   if (schaefer.crashed) outcome = badge("critical", `Crashes in year ${schaefer.crash_year.toFixed(1)}`);
   else if (schaefer.msy_check.crash_expected) outcome = badge("warning", "Crash after horizon");
   else outcome = badge("good", "Sustainable");
-  $("kpi-schaefer-sub").innerHTML = `${outcome} · MSY ${fmtInt(schaefer.msy)}/yr`;
+  $("kpi-schaefer-sub").innerHTML = `${outcome} · MSY ${fmtInt(schaefer.msy)} lbs/yr`;
 
   // Sidebar hints that depend on the response.
   const fished = limit.fished_ages;
@@ -222,7 +222,7 @@ function renderKpis() {
     ? "No age class reaches this length: nothing is fished."
     : `Fished ages: ${fished[0]}–${lastAge}+ (average length ≥ ${inches(limit.size_limit_inches)}).`;
   $("msy-hint").textContent =
-    `MSY = rK/4 = ${fmtInt(schaefer.msy)} fish/yr (H / MSY = ${schaefer.harvest_over_msy.toFixed(2)}).`;
+    `MSY = rK/4 = ${fmtInt(schaefer.msy)} lbs/yr (H / MSY = ${schaefer.harvest_over_msy.toFixed(2)}).`;
 }
 
 function renderPopulation(t) {
@@ -311,7 +311,7 @@ function renderSchaefer(t) {
 
   const traces = [
     { x: schaefer.time, y: schaefer.population, name: "Population P", mode: "lines",
-      line: { color: t.s1, width: 2 }, hovertemplate: "Year %{x:.1f}: %{y:,.0f} fish<extra></extra>" },
+      line: { color: t.s1, width: 2 }, hovertemplate: "Year %{x:.1f}: %{y:,.0f} lbs<extra></extra>" },
   ];
   if (schaefer.crashed) {
     traces.push({ x: [schaefer.crash_year], y: [0], name: "Crash", mode: "markers",
@@ -325,7 +325,7 @@ function renderSchaefer(t) {
     shapes: lines.map((l) => l.shape),
     annotations: lines.map((l) => l.annotation),
     xaxis: { title: { text: "Year" }, range: [0, schaefer.inputs.years] },
-    yaxis: { title: { text: "Population P (fish)" }, tickformat: "~s",
+    yaxis: { title: { text: "Spawning biomass P (lbs)" }, tickformat: "~s",
              range: [0, 1.05 * Math.max(K, ...schaefer.population)] },
   }), PLOT_CONFIG);
 }
@@ -340,9 +340,9 @@ function renderProduction(t) {
 
   const traces = [
     { x: P, y: production, name: "Surplus production rP(1 − P/K)", mode: "lines",
-      line: { color: t.s1, width: 2 }, hovertemplate: "P = %{x:,.0f}: %{y:,.0f} fish/yr<extra>Production</extra>" },
+      line: { color: t.s1, width: 2 }, hovertemplate: "P = %{x:,.0f} lbs: %{y:,.0f} lbs/yr<extra>Production</extra>" },
     { x: [0, K], y: [H, H], name: `Harvest H = ${fmtInt(H)}`, mode: "lines",
-      line: { color: t.s2, width: 2 }, hovertemplate: "H = %{y:,.0f} fish/yr<extra></extra>" },
+      line: { color: t.s2, width: 2 }, hovertemplate: "H = %{y:,.0f} lbs/yr<extra></extra>" },
   ];
   const equilibria = [schaefer.equilibria.stable, schaefer.equilibria.tipping_point].filter((p) => p !== null);
   if (equilibria.length && H > 0) {
@@ -356,8 +356,8 @@ function renderProduction(t) {
     hovermode: "closest",
     shapes: [msy.shape],
     annotations: [{ ...msy.annotation, xanchor: "left", x: 0 }],
-    xaxis: { title: { text: "Population P (fish)" }, tickformat: "~s" },
-    yaxis: { title: { text: "Fish per year" }, tickformat: "~s",
+    xaxis: { title: { text: "Spawning biomass P (lbs)" }, tickformat: "~s" },
+    yaxis: { title: { text: "Pounds per year" }, tickformat: "~s",
              range: [0, 1.15 * Math.max(schaefer.msy, H)] },
   }), PLOT_CONFIG);
 }

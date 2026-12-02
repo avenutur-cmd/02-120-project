@@ -1,20 +1,28 @@
 """Schaefer surplus production model for California Halibut (baseline).
 
-Models the whole population as one number P (total fish) with logistic growth
-and a constant harvest H (fish per year), in continuous time:
+Models the whole stock as one number P (spawning biomass, in pounds) with
+logistic growth and a constant harvest H (pounds per year), in continuous time:
 
     dP/dt = r P (1 - P/K) - H
 
 Surplus production r P (1 - P/K) peaks at P = K/2, where it equals rK/4: the
 maximum sustainable yield (MSY). Any constant harvest above rK/4 removes more
 fish than the population can ever replace, so the population crashes to 0.
+
+Working in pounds lets H be compared directly with the historical catches in
+historical_halibut_catch.csv (Total_Catch_Lbs).
 """
 
 import numpy as np
 from scipy.integrate import solve_ivp
 
-# Carrying capacity: the unfished equilibrium total of the Leslie matrix model (main.py).
-CARRYING_CAPACITY = 5_226_723
+import leslie_model as lm
+
+# Carrying capacity (pounds): unfished spawning biomass from leslie_model's
+# calibrated 1969-2019 hindcast (R0 = 645,964 age-1 fish/year, 22-inch limit,
+# steepness 0.9). test_carrying_capacity_matches_calibration() checks that this
+# still matches if the CSVs or calibration settings change.
+CARRYING_CAPACITY = 19_213_578
 
 # Intrinsic growth rate (per year). Assumed value.
 GROWTH_RATE = 0.2
@@ -80,10 +88,25 @@ def test_survives_below_msy():
         assert abs(sol.y[0, -1] - equilibrium) / equilibrium < 1e-4
 
 
+def test_carrying_capacity_matches_calibration():
+    """K must equal the unfished spawning biomass of the calibrated Leslie model (to the nearest pound)."""
+    params = lm.read_parameters(lm.PARAMETERS_FILE)
+    _, catches_lbs = lm.read_historical_catch(lm.CATCH_FILE)
+    recruits, _ = lm.historical_baseline(params, catches_lbs)
+    unfished = lm.spawning_biomass(params, lm.unfished_population(params, lm.LEGAL_SIZE_INCHES, recruits))
+    assert abs(unfished - CARRYING_CAPACITY) < 1, \
+        f"CARRYING_CAPACITY is {CARRYING_CAPACITY:,} but the calibrated model gives {unfished:,.0f}"
+
+
 def main():
     msy = maximum_sustainable_yield(GROWTH_RATE, CARRYING_CAPACITY)
-    print(f"Schaefer model: r = {GROWTH_RATE}, K = {CARRYING_CAPACITY:,}")
-    print(f"MSY = rK/4 = {msy:,.0f} fish/year, taken at P = K/2 = {CARRYING_CAPACITY / 2:,.0f}\n")
+    print(f"Schaefer model: r = {GROWTH_RATE}, K = {CARRYING_CAPACITY:,} lbs")
+    print(f"MSY = rK/4 = {msy:,.0f} lbs/year, taken at P = K/2 = {CARRYING_CAPACITY / 2:,.0f} lbs")
+
+    years_csv, catches_lbs = lm.read_historical_catch(lm.CATCH_FILE)
+    above = years_csv[catches_lbs > msy]
+    print(f"Historical catch exceeded MSY in {len(above)} of {len(years_csv)} years "
+          f"({years_csv[0]}-{years_csv[-1]}; mean catch {catches_lbs.mean():,.0f} lbs/year)\n")
 
     years = np.arange(0, SIMULATION_YEARS + 1, 10)
     print(f"{'H / MSY':>7} " + "".join(f"{'year ' + str(y):>12}" for y in years) + "   crash year")
@@ -98,6 +121,7 @@ def main():
 
     test_crash_above_msy()
     test_survives_below_msy()
+    test_carrying_capacity_matches_calibration()
     print("\nAll tests passed.")
 
 
