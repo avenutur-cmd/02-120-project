@@ -45,6 +45,9 @@ UNFISHED_RECRUITS, BASELINE = lm.historical_baseline(PARAMS, CATCHES_LBS, lm.STE
 HISTORICAL_F = lm.fishing_mortality_summary(BASELINE)
 
 UNFISHED_POPULATION = lm.unfished_population(PARAMS, lm.LEGAL_SIZE_INCHES, UNFISHED_RECRUITS)
+# Depletion is measured in spawning output (eggs/year), as in CDFW's Figure 2.
+# Spawning biomass in pounds is kept as the Schaefer model's K, which works in pounds.
+UNFISHED_SPAWNING_OUTPUT = lm.spawning_output(PARAMS, UNFISHED_POPULATION)
 UNFISHED_SPAWNING_LBS = lm.spawning_biomass(PARAMS, UNFISHED_POPULATION)
 
 
@@ -105,8 +108,8 @@ def run_scenario(size_limit, fishing_mortality, alpha, beta, years):
             "catch": float(lm.catch_in_numbers(PARAMS, equilibrium_population, fishing_mortality, size_limit)),
             "catch_lbs": float(lm.catch_in_lbs(PARAMS, equilibrium_population, fishing_mortality, size_limit)),
             "spawning_biomass_lbs": float(lm.spawning_biomass(PARAMS, equilibrium_population)),
-            "spawning_depletion": float(lm.spawning_biomass(PARAMS, equilibrium_population)
-                                        / UNFISHED_SPAWNING_LBS),
+            "spawning_output_depletion": float(lm.spawning_output(PARAMS, equilibrium_population)
+                                               / UNFISHED_SPAWNING_OUTPUT),
             "spawning_potential_ratio": float(eggs_per_recruit / unfished_eggs_per_recruit),
             "persists": bool(alpha * eggs_per_recruit > 1),
         },
@@ -233,6 +236,7 @@ def historical_run(result, size_limit):
         "size_limit_inches": size_limit,
         "fished_ages": PARAMS["age"][PARAMS["length"] >= size_limit].tolist(),
         "depletion": result["depletion"].tolist(),
+        "spawning_output": result["spawning_output"].tolist(),
         "spawning_biomass_lbs": result["spawning_biomass"].tolist(),
         "fishing_mortality": result["fishing_mortality"].tolist(),
         "catch_lbs": result["catch_lbs"].tolist(),
@@ -263,6 +267,7 @@ def historical(request: HistoricalRequest):
         "historical_catch_lbs": CATCHES_LBS.tolist(),
         "calibration": {
             "unfished_recruits": float(UNFISHED_RECRUITS),
+            "unfished_spawning_output": float(UNFISHED_SPAWNING_OUTPUT),
             "unfished_spawning_biomass_lbs": float(UNFISHED_SPAWNING_LBS),
             "steepness": lm.STEEPNESS,
             "initial_depletion": lm.INITIAL_DEPLETION,

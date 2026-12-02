@@ -14,7 +14,8 @@ Historical hindcast: the real 1969-2019 catches (pounds) are replayed through
 the density-dependent model. Each year we solve for the fishing mortality F
 that removes exactly that year's catch, and unfished recruitment R0 is
 calibrated (once, under the historical 22-inch limit) so the stock ends at the
-2020 CDFW stock assessment's estimate of 23.5% of unfished spawning biomass.
+2020 CDFW stock assessment's estimate of 23.5% of unfished spawning output
+(eggs produced per year).
 The same R0 and 1969 starting stock can then replay the catches under any
 other size limit.
 """
@@ -48,14 +49,14 @@ STEEPNESS = 0.9
 
 SIMULATION_YEARS = 50
 
-# Spawning biomass at the start of the hindcast as a fraction of unfished
-# spawning biomass. Source: Figure 2 of the 2020 CDFW California Halibut Stock
-# Assessment, which estimates the stock was around 25% of unfished spawning
-# biomass in 1971, after decades of fishing since 1916. (Our catch series starts in 1969.)
+# Spawning output (eggs per year) at the start of the hindcast as a fraction of
+# unfished spawning output. Source: Figure 2 of the 2020 CDFW California Halibut
+# Stock Assessment, which estimates the stock was around 25% of unfished in 1971,
+# after decades of fishing since 1916. (Our catch series starts in 1969.)
 INITIAL_DEPLETION = 0.25
 
-# Spawning biomass at the end of the hindcast (after the 2019 catch) as a fraction
-# of unfished spawning biomass. Source: 2020 CDFW California Halibut Stock Assessment.
+# Spawning output at the end of the hindcast (after the 2019 catch) as a fraction
+# of unfished spawning output. Source: 2020 CDFW California Halibut Stock Assessment.
 TARGET_FINAL_DEPLETION = 0.235
 
 # Largest fishing mortality the catch solver will try. At F = 20 about 99% of
@@ -277,12 +278,22 @@ def biomass(params, population):
 
 
 def spawning_biomass(params, population):
-    """Weight of mature fish in pounds: the depletion measure in CDFW's Figure 2.
+    """Weight of mature fish in pounds (ages with fecundity > 0, so 3+ in our data).
 
-    An age class counts as mature if it produces eggs (fecundity > 0), so in our
-    data ages 1-2 are left out and ages 3+ count in full.
+    Kept for reporting stock size in pounds (and as the Schaefer K); depletion
+    is measured with spawning_output() instead.
     """
     return population @ (params["weight_lbs"] * (params["fecundity"] > 0))
+
+
+def spawning_output(params, population):
+    """Eggs produced per year: each age class weighted by its fecundity.
+
+    This is the depletion measure in CDFW's Figure 2. Unlike a mature/immature
+    cutoff, it counts a 15-year-old (2.5 million eggs) as worth 50 three-year-olds
+    (50,000 eggs). Works on one vector or a whole history.
+    """
+    return population @ params["fecundity"]
 
 
 def solve_fishing_mortality(params, population, target_catch_lbs, legal_size):
@@ -309,15 +320,15 @@ def solve_fishing_mortality(params, population, target_catch_lbs, legal_size):
 
 
 def equilibrium_depletion(params, fishing_mortality, legal_size, steepness):
-    """Spawning biomass of a population fished at constant F for a long time,
-    as a fraction of unfished spawning biomass.
+    """Spawning output of a population fished at constant F for a long time,
+    as a fraction of unfished spawning output.
 
-    Both biomasses are proportional to R0, so R0 cancels and any value works here.
+    Both are proportional to R0, so R0 cancels and any value works here.
     """
     alpha, beta = beverton_holt_parameters(params, legal_size, steepness, 1.0)
     recruits = equilibrium_recruits(params, fishing_mortality, legal_size, alpha, beta)
-    fished = spawning_biomass(params, recruits * survivorship(params, fishing_mortality, legal_size))
-    return fished / spawning_biomass(params, unfished_population(params, legal_size, 1.0))
+    fished = spawning_output(params, recruits * survivorship(params, fishing_mortality, legal_size))
+    return fished / spawning_output(params, unfished_population(params, legal_size, 1.0))
 
 
 def depleted_population(params, unfished_recruits, legal_size, steepness, depletion):
@@ -357,13 +368,14 @@ def hindcast(params, catches_lbs, unfished_recruits, legal_size=LEGAL_SIZE_INCHE
     - fishing_mortality, collapsed, catch_lbs: one entry per catch year.
       catch_lbs is the catch actually taken, which falls short of the
       historical catch in collapse years.
-    - spawning_biomass: pounds of mature fish for every row of population.
-    - depletion: spawning biomass / unfished spawning biomass for every row.
+    - spawning_output: eggs produced per year for every row of population.
+    - spawning_biomass: pounds of mature fish for every row (for reference).
+    - depletion: spawning output / unfished spawning output for every row.
     - initial_fishing_mortality: the constant F behind the starting population
       (None when initial_population was passed in).
     """
     alpha, beta = beverton_holt_parameters(params, legal_size, steepness, unfished_recruits)
-    unfished_spawning = spawning_biomass(params, unfished_population(params, legal_size, unfished_recruits))
+    unfished_output = spawning_output(params, unfished_population(params, legal_size, unfished_recruits))
     if initial_population is None:
         initial, initial_fishing_mortality = depleted_population(params, unfished_recruits, legal_size,
                                                                  steepness, initial_depletion)
@@ -383,14 +395,15 @@ def hindcast(params, catches_lbs, unfished_recruits, legal_size=LEGAL_SIZE_INCHE
         population[t + 1] = survival_matrix @ population[t]
         population[t + 1, 0] = beverton_holt(eggs, alpha, beta)
 
-    spawning = spawning_biomass(params, population)
+    output = spawning_output(params, population)
     return {
         "population": population,
         "fishing_mortality": fishing_mortality,
         "collapsed": collapsed,
         "catch_lbs": caught,
-        "spawning_biomass": spawning,
-        "depletion": spawning / unfished_spawning,
+        "spawning_output": output,
+        "spawning_biomass": spawning_biomass(params, population),
+        "depletion": output / unfished_output,
         "initial_fishing_mortality": initial_fishing_mortality,
     }
 
@@ -399,7 +412,7 @@ def calibrate_unfished_recruits(params, catches_lbs, legal_size=22.0, steepness=
                                 initial_depletion=0.25, target_final_depletion=0.235,
                                 tolerance=1e-9):
     """Find the unfished recruitment R0 whose hindcast ends at target_final_depletion
-    (spawning biomass after the last year's catch / unfished spawning biomass).
+    (spawning output after the last year's catch / unfished spawning output).
 
     A bigger R0 means a bigger stock, so the same catches take a smaller share
     of it and the final depletion is higher. That makes bisection work: keep an
@@ -543,21 +556,24 @@ def main():
               f"{catch:>12,.0f}")
 
     print(f"\nHistorical hindcast {years[0]}-{years[-1]}: start at {INITIAL_DEPLETION:.1%} of unfished "
-          f"spawning biomass, calibrate R0 to end at {TARGET_FINAL_DEPLETION:.1%}")
+          f"spawning output, calibrate R0 to end at {TARGET_FINAL_DEPLETION:.1%}")
     unfished = unfished_population(params, LEGAL_SIZE_INCHES, unfished_recruits)
     print(f"Calibrated R0: {unfished_recruits:,.0f} age-1 fish/year")
-    print(f"Unfished spawning biomass: {spawning_biomass(params, unfished):,.0f} lbs "
-          f"(total biomass {biomass(params, unfished):,.0f} lbs)")
+    print(f"Unfished spawning output: {spawning_output(params, unfished):,.0f} eggs/year "
+          f"(spawning biomass {spawning_biomass(params, unfished):,.0f} lbs)")
     print(f"Constant F behind the {years[0]} starting stock: {result['initial_fishing_mortality']:.4f}")
 
-    print(f"\n{'year':>4} {'catch (lbs)':>14} {'F':>8} {'spawning (lbs)':>15} {'depletion':>10}")
+    print(f"\n{'year':>4} {'catch (lbs)':>14} {'F':>8} {'eggs (billions)':>16} {'depletion':>10}")
     for t, year in enumerate(years):
         if t % 5 == 0 or year == years[-1]:
             flag = "  COLLAPSE" if result["collapsed"][t] else ""
             print(f"{year:>4} {catches_lbs[t]:>14,.0f} {result['fishing_mortality'][t]:>8.4f} "
-                  f"{result['spawning_biomass'][t]:>15,.0f} {result['depletion'][t]:>10.1%}{flag}")
+                  f"{result['spawning_output'][t] / 1e9:>16,.1f} {result['depletion'][t]:>10.1%}{flag}")
     print(f"After {years[-1]} catch: depletion {result['depletion'][-1]:.4%}")
     print(f"Collapse years: {years[result['collapsed']].tolist() or 'none'}")
+    highest = np.argsort(result["fishing_mortality"])[::-1][:3]
+    print("Highest F: " + ", ".join(f"{years[t]} F = {result['fishing_mortality'][t]:.3f}"
+                                    for t in sorted(highest)))
 
     error = check_hindcast_catches(params, result, catches_lbs, LEGAL_SIZE_INCHES)
     print(f"Self-check passed: solved F reproduces every non-collapsed year's catch "

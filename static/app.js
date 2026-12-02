@@ -417,8 +417,9 @@ function renderHistoricalSummary() {
   }
   $("hist-summary").textContent = text;
   $("hist-calibration").textContent =
-    `Calibrated R₀ = ${fmtInt(c.unfished_recruits)} age-1 fish/yr; unfished spawning biomass ` +
-    `${fmtInt(c.unfished_spawning_biomass_lbs)} lbs; the 1969 stock is the equilibrium under a constant ` +
+    `Calibrated R₀ = ${fmtInt(c.unfished_recruits)} age-1 fish/yr; unfished spawning output ` +
+    `${fmtInt(c.unfished_spawning_output / 1e9)} billion eggs/yr (spawning biomass ` +
+    `${fmtInt(c.unfished_spawning_biomass_lbs)} lbs); the 1969 stock is the equilibrium under a constant ` +
     `F = ${c.initial_fishing_mortality.toFixed(3)}.`;
 }
 
@@ -443,7 +444,7 @@ function renderHistoricalDepletion(t) {
   const hover = "%{x}: %{y:.1%}<extra>%{fullData.name}</extra>";
 
   $("hist-depletion-caption").textContent =
-    `Spawning biomass at the start of each year; ${historical.depletion_years.at(-1)} is the stock after the ` +
+    `Spawning output (eggs per year) at the start of each year; ${historical.depletion_years.at(-1)} is the stock after the ` +
     `${historical.years.at(-1)} catch.` +
     (names.same ? " Move the slider to compare another size limit with the historical 22″ limit." : "");
 
@@ -464,7 +465,7 @@ function renderHistoricalDepletion(t) {
     shapes: [start.shape, target.shape, ...collapseBands(t, historical.scenario.collapse_years)],
     annotations: [start.annotation, target.annotation],
     xaxis: { title: { text: "Year" } },
-    yaxis: { title: { text: "% of unfished spawning biomass" }, tickformat: ".0%" },
+    yaxis: { title: { text: "% of unfished spawning output" }, tickformat: ".0%" },
   }), PLOT_CONFIG);
 }
 
