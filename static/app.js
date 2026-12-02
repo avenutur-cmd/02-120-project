@@ -1,24 +1,28 @@
 // Front end for the California Halibut simulator.
 //
-// Every slider change sends the current slider values to the two FastAPI
-// endpoints (/api/leslie and /api/schaefer) with fetch(), waits for the JSON
-// they return, and redraws the KPI cards, charts, and checks table from it.
+// Every slider change sends the current slider values to the FastAPI
+// endpoints (/api/leslie, /api/schaefer and /api/historical) with fetch(),
+// waits for the JSON they return, and redraws the KPI cards, charts, and
+// checks table from it.
 
-const SLIDER_IDS = ["fishing_mortality", "size_limit_inches", "steepness", "years", "harvest"];
+const SLIDER_IDS = ["fishing_mortality", "size_limit_inches", "steepness", "years", "harvest", "hist_size_limit"];
 const LESLIE_FIELDS = ["fishing_mortality", "size_limit_inches", "steepness", "years"];
 
 // Used before the first Schaefer response arrives: r = 0.2, K = 19,213,578 lbs.
 const DEFAULT_MSY = 0.2 * 19_213_578 / 4;
 
+// A preset only sets the sliders it lists. ca_limit's fishing_mortality is
+// filled in at load time with the median F solved from the 1969-2019 catches
+// (GET /api/historical-f); it stays null if that request fails.
 const PRESETS = {
-  unfished:    { fishing_mortality: 0,   size_limit_inches: 22, steepness: 0.9, years: 50,  harvest: 0,      tab: "leslie" },
-  ca_limit:    { fishing_mortality: 0.3, size_limit_inches: 22, steepness: 0.9, years: 50,  harvest: 750000, tab: "leslie" },
-  overfishing: { fishing_mortality: 0.6, size_limit_inches: 0,  steepness: 0.9, years: 100, harvest: 750000, tab: "leslie" },
+  unfished:    { fishing_mortality: 0,    size_limit_inches: 22, steepness: 0.9, years: 50,  harvest: 0,      tab: "leslie" },
+  ca_limit:    { fishing_mortality: null, size_limit_inches: 22, steepness: 0.9, years: 50,  harvest: 750000, tab: "leslie" },
+  overfishing: { fishing_mortality: 0.6,  size_limit_inches: 0,  steepness: 0.9, years: 100, harvest: 750000, tab: "leslie" },
   // harvest: null means 1.5 x MSY, computed when the button is pressed.
-  msy_crash:   { fishing_mortality: 0.3, size_limit_inches: 22, steepness: 0.9, years: 50,  harvest: null,   tab: "schaefer" },
+  msy_crash:   { fishing_mortality: 0.3,  size_limit_inches: 22, steepness: 0.9, years: 50,  harvest: null,   tab: "schaefer" },
 };
 
-const state = { leslie: null, schaefer: null, controller: null, timer: null };
+const state = { leslie: null, schaefer: null, historical: null, historicalF: null, controller: null, timer: null };
 
 const $ = (id) => document.getElementById(id);
 const fmtInt = (n) => Math.round(n).toLocaleString("en-US");
@@ -26,11 +30,12 @@ const fmtPct = (x, digits = 0) => `${(100 * x).toFixed(digits)}%`;
 const inches = (x) => `${Number(x).toFixed(1).replace(/\.0$/, "")}″`;
 
 const FORMATS = {
-  fishing_mortality: (v) => `${v.toFixed(2)} /yr`,
+  fishing_mortality: (v) => `${v.toFixed(3)} /yr`,
   size_limit_inches: (v) => inches(v),
   steepness: (v) => v.toFixed(2),
   years: (v) => `${v} yr`,
   harvest: (v) => `${fmtInt(v)} lbs/yr`,
+  hist_size_limit: (v) => inches(v),
 };
 
 // ---------- Talking to the Python API ----------
@@ -58,6 +63,19 @@ async function postJSON(url, body, signal) {
   return response.json();
 }
 
+async function loadHistoricalF() {
+  // The "Current CA regulation" preset uses the real historical median F.
+  const response = await fetch("/api/historical-f");
+  if (!response.ok) throw new Error(`/api/historical-f returned ${response.status}`);
+  const f = await response.json();
+  state.historicalF = f;
+  PRESETS.ca_limit.fishing_mortality = f.median;
+  $("preset-hint").textContent =
+    `Current CA regulation: 22″ limit at the historical median F = ${f.median.toFixed(3)} ` +
+    `(${f.years[0]}–${f.years[1]} hindcast; middle half ${f.p25.toFixed(2)}–${f.p75.toFixed(2)}, ` +
+    `full range ${f.min.toFixed(2)}–${f.max.toFixed(2)}).`;
+}
+
 async function update() {
   // Cancel any request still in flight, so a slow old response can never
   // overwrite the charts after a newer one has been drawn.
@@ -68,16 +86,19 @@ async function update() {
   const inputs = readInputs();
   const leslieBody = Object.fromEntries(LESLIE_FIELDS.map((k) => [k, inputs[k]]));
   const schaeferBody = { harvest: inputs.harvest, years: inputs.years };
+  const historicalBody = { size_limit_inches: inputs.hist_size_limit };
 
   document.querySelector("main").classList.add("loading");
   setStatus("Updating…");
   try {
-    const [leslie, schaefer] = await Promise.all([
+    const [leslie, schaefer, historical] = await Promise.all([
       postJSON("/api/leslie", leslieBody, controller.signal),
       postJSON("/api/schaefer", schaeferBody, controller.signal),
+      postJSON("/api/historical", historicalBody, controller.signal),
     ]);
     state.leslie = leslie;
     state.schaefer = schaefer;
+    state.historical = historical;
     render();
     setStatus("");
   } catch (error) {
@@ -112,10 +133,11 @@ function showSliderValues() {
 function applyPreset(name) {
   const preset = PRESETS[name];
   for (const id of SLIDER_IDS) {
-    const value = id === "harvest" && preset.harvest === null
-      ? 1.5 * (state.schaefer ? state.schaefer.msy : DEFAULT_MSY)
-      : preset[id];
-    $(id).value = value;
+    if (id === "harvest" && preset.harvest === null) {
+      $(id).value = 1.5 * (state.schaefer ? state.schaefer.msy : DEFAULT_MSY);
+    } else if (preset[id] !== undefined && preset[id] !== null) {
+      $(id).value = preset[id];
+    }
   }
   showSliderValues();
   markPreset(name);
@@ -179,6 +201,10 @@ function render() {
   renderAges(t);
   renderSchaefer(t);
   renderProduction(t);
+  renderHistoricalSummary();
+  renderHistoricalDepletion(t);
+  renderHistoricalCatch(t);
+  renderHistoricalF(t);
   renderChecks();
 }
 
@@ -201,7 +227,8 @@ function renderKpis() {
 
   $("kpi-catch").textContent = fmtInt(limit.equilibrium.catch);
   $("kpi-catch-sub").textContent =
-    `fish/yr at equilibrium · indiscriminate: ${fmtInt(indiscriminate.equilibrium.catch)}`;
+    `fish/yr (${fmtInt(limit.equilibrium.catch_lbs)} lbs/yr) at equilibrium · ` +
+    `indiscriminate: ${fmtInt(indiscriminate.equilibrium.catch)}`;
 
   $("kpi-spr").textContent = fmtPct(limit.equilibrium.spawning_potential_ratio);
   $("kpi-spr-sub").innerHTML =
@@ -362,8 +389,138 @@ function renderProduction(t) {
   }), PLOT_CONFIG);
 }
 
+// ---------- Historical tab ----------
+
+function fishedAgesText(fishedAges, size) {
+  const lastAge = state.leslie.ages.at(-1);
+  return fishedAges.length === 0
+    ? "No age class reaches this length: nothing can be caught, so every year collapses."
+    : `Fished ages: ${fishedAges[0]}–${lastAge}+ (average length ≥ ${inches(size)}).`;
+}
+
+function describeRun(run) {
+  const collapses = run.collapse_years.length;
+  return `ends at ${fmtPct(run.final_depletion, 1)} of unfished (lowest ${fmtPct(run.lowest_depletion, 1)}), ` +
+    `${collapses === 0 ? "no collapse years" : `${collapses} collapse year${collapses === 1 ? "" : "s"}`}, ` +
+    `took ${fmtPct(run.catch_taken_share, 1)} of the reported catch`;
+}
+
+function renderHistoricalSummary() {
+  const { historical } = state;
+  const scenario = historical.scenario;
+  const c = historical.calibration;
+  $("hist-fished-hint").textContent = fishedAgesText(scenario.fished_ages, scenario.size_limit_inches);
+  let text = `Historical 22″ limit: ${describeRun(historical.baseline)}.`;
+  if (scenario.size_limit_inches !== historical.baseline.size_limit_inches) {
+    text += ` ${inches(scenario.size_limit_inches)} limit: ${describeRun(scenario)}.`;
+    if (scenario.catch_taken_share < 0.999) {
+      text += " Its legal-size fish could not supply the full reported catch, so it is not a like-for-like" +
+        " comparison with history.";
+    }
+  }
+  $("hist-summary").textContent = text;
+  $("hist-calibration").textContent =
+    `Calibrated R₀ = ${fmtInt(c.unfished_recruits)} age-1 fish/yr; unfished spawning biomass ` +
+    `${fmtInt(c.unfished_spawning_biomass_lbs)} lbs; the 1969 stock is the equilibrium under a constant ` +
+    `F = ${c.initial_fishing_mortality.toFixed(3)}.`;
+}
+
+// Shade each collapse year of a run as a light red band.
+function collapseBands(t, years) {
+  return years.map((y) => ({
+    type: "rect", xref: "x", yref: "paper", x0: y - 0.5, x1: y + 0.5, y0: 0, y1: 1,
+    fillcolor: t.critical, opacity: 0.12, line: { width: 0 }, layer: "below",
+  }));
+}
+
+function historicalNames() {
+  const { historical } = state;
+  const same = historical.scenario.size_limit_inches === historical.baseline.size_limit_inches;
+  return { same, baseline: "Historical 22″ limit", scenario: `Replay: ${inches(historical.scenario.size_limit_inches)} limit` };
+}
+
+function renderHistoricalDepletion(t) {
+  const { historical } = state;
+  const names = historicalNames();
+  const c = historical.calibration;
+  const hover = "%{x}: %{y:.1%}<extra>%{fullData.name}</extra>";
+
+  $("hist-depletion-caption").textContent =
+    `Spawning biomass at the start of each year; ${historical.depletion_years.at(-1)} is the stock after the ` +
+    `${historical.years.at(-1)} catch.` +
+    (names.same ? " Move the slider to compare another size limit with the historical 22″ limit." : "");
+
+  const traces = [
+    { x: historical.depletion_years, y: historical.baseline.depletion, name: names.baseline,
+      mode: "lines", line: { color: t.text2, width: 2 }, hovertemplate: hover },
+  ];
+  if (!names.same) {
+    traces.push({ x: historical.depletion_years, y: historical.scenario.depletion, name: names.scenario,
+                  mode: "lines", line: { color: t.s1, width: 2 }, hovertemplate: hover });
+  }
+  const start = referenceLine(t, c.initial_depletion, "25%: 1969 start (CDFW Fig. 2)");
+  const target = referenceLine(t, c.target_final_depletion, "23.5%: CDFW 2019 estimate");
+  target.annotation.yanchor = "top";
+
+  Plotly.react("chart-hist-depletion", traces, layout(t, {
+    hovermode: "x unified",
+    shapes: [start.shape, target.shape, ...collapseBands(t, historical.scenario.collapse_years)],
+    annotations: [start.annotation, target.annotation],
+    xaxis: { title: { text: "Year" } },
+    yaxis: { title: { text: "% of unfished spawning biomass" }, tickformat: ".0%" },
+  }), PLOT_CONFIG);
+}
+
+function renderHistoricalCatch(t) {
+  const { historical } = state;
+  const names = historicalNames();
+  const traces = [
+    { type: "bar", x: historical.years, y: historical.historical_catch_lbs, name: "Reported catch",
+      marker: { color: t.axis }, hovertemplate: "%{x}: %{y:,.0f} lbs<extra>Reported</extra>" },
+    { x: historical.years, y: historical.scenario.catch_lbs, mode: "lines",
+      name: `Catch taken, ${names.same ? names.baseline : names.scenario}`,
+      line: { color: names.same ? t.text2 : t.s1, width: 2 },
+      hovertemplate: "%{x}: %{y:,.0f} lbs<extra>Taken</extra>" },
+  ];
+  Plotly.react("chart-hist-catch", traces, layout(t, {
+    hovermode: "x unified", bargap: 0.15,
+    shapes: collapseBands(t, historical.scenario.collapse_years),
+    xaxis: { title: { text: "Year" } },
+    yaxis: { title: { text: "Pounds per year" }, tickformat: "~s" },
+  }), PLOT_CONFIG);
+}
+
+function renderHistoricalF(t) {
+  const { historical } = state;
+  const names = historicalNames();
+  const hover = "%{x}: F = %{y:.3f}<extra>%{fullData.name}</extra>";
+  const traces = [
+    { x: historical.years, y: historical.baseline.fishing_mortality, name: names.baseline,
+      mode: "lines+markers", marker: { size: 4 }, line: { color: t.text2, width: 2 }, hovertemplate: hover },
+  ];
+  if (!names.same) {
+    traces.push({ x: historical.years, y: historical.scenario.fishing_mortality, name: names.scenario,
+                  mode: "lines+markers", marker: { size: 4 }, line: { color: t.s1, width: 2 }, hovertemplate: hover });
+  }
+  const median = historical.historical_f.median;
+  Plotly.react("chart-hist-f", traces, layout(t, {
+    hovermode: "x unified",
+    shapes: [
+      // On a log axis Plotly places shapes and annotations by log10 of the value.
+      { type: "line", xref: "paper", x0: 0, x1: 1, y0: Math.log10(median), y1: Math.log10(median),
+        line: { color: t.muted, width: 1, dash: "dash" } },
+      ...collapseBands(t, historical.scenario.collapse_years),
+    ],
+    annotations: [{ xref: "paper", x: 0, y: Math.log10(median), xanchor: "left", yanchor: "bottom",
+                    text: `historical median F = ${median.toFixed(3)}`, showarrow: false,
+                    font: { color: t.text2, size: 11 } }],
+    xaxis: { title: { text: "Year" } },
+    yaxis: { title: { text: "Fishing mortality F (per year)" }, type: "log", rangemode: "normal" },
+  }), PLOT_CONFIG);
+}
+
 function renderChecks() {
-  const { leslie, schaefer } = state;
+  const { leslie, schaefer, historical } = state;
   const c = leslie.checks;
   const close = (a, b, tol = 1e-6) => Math.abs(a - b) <= tol * Math.max(1, Math.abs(b));
   const pass = (ok) => (ok ? badge("good", "Pass") : badge("critical", "Fail"));
@@ -404,6 +561,21 @@ function renderChecks() {
              check.crashed_within_horizon ? `crash (year ${schaefer.crash_year.toFixed(1)})` : "no crash",
              result]);
 
+  const calibration = historical.calibration;
+  const final = historical.baseline.final_depletion;
+  rows.push(["R₀ calibration",
+             `Historical 22″ hindcast ends at the CDFW 2019 estimate (R₀ = ${fmtInt(calibration.unfished_recruits)})`,
+             fmtPct(calibration.target_final_depletion, 2), fmtPct(final, 4),
+             pass(close(final, calibration.target_final_depletion))]);
+  for (const [label, run] of [["historical 22″", historical.baseline],
+                              [`replay ${inches(historical.scenario.size_limit_inches)}`, historical.scenario]]) {
+    const sc = run.self_check;
+    const skipped = run.collapse_years.length ? `; ${run.collapse_years.length} collapse years skipped` : "";
+    rows.push([`Catch reconstruction (${label})`, `Solved F fed back into catch_in_lbs() vs. the CSV${skipped}`,
+               "relative error < 1e-6", sc.passed ? `max ${sc.max_error.toExponential(1)}` : sc.message,
+               pass(sc.passed)]);
+  }
+
   $("checks-body").innerHTML = rows.map(([name, detail, expected, model, status]) =>
     `<tr><td>${name}<span class="detail">${detail}</span></td><td>${expected}</td><td>${model}</td><td>${status}</td></tr>`
   ).join("");
@@ -434,5 +606,10 @@ matchMedia("(max-width: 599px)").addEventListener("change", () => {
 });
 
 showSliderValues();
-markPreset("ca_limit");
-update();
+loadHistoricalF()
+  .then(() => applyPreset("ca_limit"))
+  .catch((error) => {
+    // Still draw the page with the slider defaults, and say why the preset is missing.
+    setStatus(`${error.message}; the Current CA regulation preset needs the historical F.`, true);
+    update();
+  });

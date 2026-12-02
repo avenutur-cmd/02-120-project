@@ -453,7 +453,8 @@ def replay_size_limit(params, catches_lbs, recruits, baseline, size_limit, steep
 
 
 def fishing_mortality_summary(result):
-    """Median, mean, min and max of the solved F, leaving out collapse years.
+    """Median, middle half (25th-75th percentile), mean, min and max of the solved F,
+    leaving out collapse years.
 
     In a collapse year F is just the solver's cap (MAX_FISHING_MORTALITY), not
     a real estimate, so it would distort the mean and max.
@@ -461,6 +462,8 @@ def fishing_mortality_summary(result):
     solved = result["fishing_mortality"][~result["collapsed"]]
     return {
         "median": float(np.median(solved)),
+        "p25": float(np.percentile(solved, 25)),
+        "p75": float(np.percentile(solved, 75)),
         "mean": float(np.mean(solved)),
         "min": float(np.min(solved)),
         "max": float(np.max(solved)),

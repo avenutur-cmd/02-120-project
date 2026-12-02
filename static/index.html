@@ -19,10 +19,11 @@
         <h2>Scenarios</h2>
         <div class="presets">
           <button type="button" data-preset="unfished">Unfished</button>
-          <button type="button" data-preset="ca_limit">22-inch CA limit</button>
+          <button type="button" data-preset="ca_limit">Current CA regulation</button>
           <button type="button" data-preset="overfishing">Indiscriminate overfishing</button>
           <button type="button" data-preset="msy_crash">Schaefer MSY crash</button>
         </div>
+        <p class="hint" id="preset-hint">&nbsp;</p>
       </section>
 
       <!-- Each slider's id is the name of the API field it controls. -->
@@ -30,7 +31,7 @@
         <h2>Age-structured model</h2>
         <div class="control">
           <label for="fishing_mortality">Fishing mortality F <output for="fishing_mortality"></output></label>
-          <input type="range" id="fishing_mortality" min="0" max="2" step="0.01" value="0.3">
+          <input type="range" id="fishing_mortality" min="0" max="2" step="0.001" value="0.4">
           <p class="hint">Instantaneous rate per year, applied to fish at or above the size limit.</p>
         </div>
         <div class="control">
@@ -87,6 +88,7 @@
 
       <div class="tabs" role="tablist">
         <button type="button" role="tab" id="tab-btn-leslie" aria-controls="tab-leslie" aria-selected="true" data-tab="leslie">Size limit vs. indiscriminate</button>
+        <button type="button" role="tab" id="tab-btn-historical" aria-controls="tab-historical" aria-selected="false" data-tab="historical">Historical 1969–2019</button>
         <button type="button" role="tab" id="tab-btn-schaefer" aria-controls="tab-schaefer" aria-selected="false" data-tab="schaefer">Schaefer model &amp; checks</button>
       </div>
 
@@ -100,6 +102,45 @@
           <h3>Age distribution in the final year</h3>
           <p class="caption">Bars: fish in each age class at the end of the simulation. Line: the unfished survivorship curve.</p>
           <div class="chart" id="chart-ages"></div>
+        </div>
+      </section>
+
+      <section class="panel" id="tab-historical" role="tabpanel" aria-labelledby="tab-btn-historical" hidden>
+        <div class="card">
+          <h3>Replay the real 1969–2019 catches under a different size limit</h3>
+          <p class="caption">
+            Each year the model takes exactly the reported catch (pounds) and solves for the fishing mortality F
+            that removes it. Unfished recruitment R₀ was calibrated once, under the historical 22″ limit, so the
+            stock starts at 25% of unfished spawning biomass in 1969 and ends at 23.5% after the 2019 catch.
+            Every replay starts from that same 1969 stock; only which fish the catch comes from changes.
+          </p>
+          <div class="control">
+            <label for="hist_size_limit">Replay size limit <output for="hist_size_limit"></output></label>
+            <input type="range" id="hist_size_limit" min="0" max="35" step="0.5" value="22">
+            <p class="hint" id="hist-fished-hint">&nbsp;</p>
+          </div>
+          <p class="summary" id="hist-summary"></p>
+          <p class="source">
+            Sources: starting depletion of 25% from Figure 2 of the 2020 CDFW California Halibut Stock
+            Assessment, which estimates the stock was around 25% of unfished spawning biomass in 1971 after
+            decades of fishing since 1916 (our catch series starts in 1969). Final depletion of 23.5% and
+            steepness h = 0.9 from the same assessment. <span id="hist-calibration"></span>
+          </p>
+        </div>
+        <div class="card">
+          <h3>Spawning biomass, % of unfished</h3>
+          <p class="caption" id="hist-depletion-caption"></p>
+          <div class="chart" id="chart-hist-depletion"></div>
+        </div>
+        <div class="card">
+          <h3>Reported catch vs. catch the stock could supply</h3>
+          <p class="caption">Bars: reported catch. Line: catch actually taken under the replay size limit. Shaded years: the legal-size fish could not supply the full catch (collapse years).</p>
+          <div class="chart" id="chart-hist-catch"></div>
+        </div>
+        <div class="card">
+          <h3>Fishing mortality needed to take each year's catch</h3>
+          <p class="caption">Log scale. F = 20 is the solver's cap, reached only in collapse years.</p>
+          <div class="chart" id="chart-hist-f"></div>
         </div>
       </section>
 
